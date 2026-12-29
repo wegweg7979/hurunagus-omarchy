@@ -1,0 +1,140 @@
+---
+# Hurunagus Omarchy: build, lint, publish to GHCR -- weekly, on push and on PR.
+#
+# Derived from arch-bootc's build-omarchy.yml (same rootful podman login/push,
+# dated tag pushed first, no PR publishing, per-ref concurrency). Differences:
+#   - the base is ghcr.io/wegweg7979/arch-bootc-omarchy:latest (built weekly
+#     Mondays 04:23 UTC); this runs Tuesdays 06:00 UTC so it picks up that
+#     week's base.
+#   - no kernel pin, no cosign signing, no bcvk boot test (same as arch-bootc:
+#     hosted runners have no KVM, and the Arch image is unsigned).
+#
+# Triggers: pull requests build and lint but never publish; pushes to main,
+# the weekly Tuesday cron and workflow_dispatch publish :latest plus a dated
+# immutable tag.
+#
+# ONE-TIME SETUP: the GHCR package hurunagus-omarchy must be linked to this
+# repo with the Admin role under package settings -> "Manage Actions access"
+# (write_package is refused at the first blob upload until then, and there is
+# no REST API for user-namespace package access).
+name: Build Hurunagus Omarchy image
+
+on:
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: '0 6 * * 2' # Tuesdays 06:00 UTC, after arch-bootc's Monday build
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/README.md'
+      - '**/docs/**'
+  workflow_dispatch:
+
+env:
+  # repo owner is the GHCR namespace: ghcr.io/<owner>/hurunagus-omarchy.
+  IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}" # do not edit
+
+concurrency:
+  # PR runs cancel their own superseded builds; publish runs (push, cron,
+  # dispatch on main) queue behind each other and are never cancelled mid-push.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build_push:
+    name: Build and push hurunagus-omarchy
+    runs-on: ubuntu-24.04
+
+    permissions:
+      # read: this job commits nothing.
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Never leave the token in .git/config: later steps sudo-execute
+          # checked-out build scripts and this job never writes git.
+          persist-credentials: false
+
+      # The Arch Omarchy base is ~9 GiB and the runner has ~14 GiB free on /.
+      # extra-squeeze is this action's only input at the pinned SHA (it does
+      # not take remove-codeql); it drops the preinstalled toolchains.
+      - name: Maximize build space
+        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+        with:
+          extra-squeeze: true
+
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Check Just syntax
+        run: just check
+
+      - name: Prepare environment
+        run: |
+          set -euo pipefail
+          # Lowercase the image uri https://github.com/macbre/push-to-ghcr/issues/12
+          image_name="$(just image_name)"
+          echo "IMAGE_NAME=${image_name,,}" >> "${GITHUB_ENV}"
+          echo "IMAGE_REGISTRY=${IMAGE_REGISTRY,,}" >> "${GITHUB_ENV}"
+
+      # Publish-only: login on anything except a PR, from the default branch
+      # only. PR runs build without credentials and push nothing.
+      #
+      # Explicit rootful podman login into root's own authfile rather than
+      # docker/login-action: that action writes the runner user's
+      # ~/.docker/config.json and rootful podman only finds it through a
+      # sudo -E env fallback. This writes /run/containers/0/auth.json, which
+      # the push passes explicitly with --authfile.
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo install -d -m 700 /run/containers/0
+          printf '%s' "${GHCR_TOKEN}" | sudo podman login --authfile /run/containers/0/auth.json -u "${{ github.actor }}" --password-stdin ghcr.io
+
+      - name: Build image
+        run: sudo -E "$(command -v just)" build
+
+      - name: Lint image
+        run: sudo -E "$(command -v just)" lint
+
+      # Two tags: the mutable :latest every box upgrades from, and a dated
+      # immutable tag to pin a system to when a week goes bad.
+      - name: Tag image
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          set -euo pipefail
+          stamp="$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          sudo -E podman tag "${IMAGE_NAME}:latest" "${IMAGE_NAME}:${stamp}"
+          echo "IMMUTABLE_TAG=${stamp}" >> "${GITHUB_ENV}"
+
+      - name: Push to GHCR
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        id: push-image
+        run: |
+          set -euo pipefail
+          # Dated tag first: a mid-loop failure must never leave :latest (what
+          # every box follows) moved without its immutable tag behind it.
+          for tag in "${IMMUTABLE_TAG}" latest; do
+            sudo podman push --authfile /run/containers/0/auth.json \
+              --digestfile=/tmp/digestfile "${IMAGE_NAME}:${tag}" \
+              "${IMAGE_REGISTRY}/${IMAGE_NAME}:${tag}"
+          done
+          digest=$(< /tmp/digestfile)
+          size=$(sudo podman image inspect "${IMAGE_NAME}:latest" --format '{{.Size}}')
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### ${IMAGE_REGISTRY}/${IMAGE_NAME}:${IMMUTABLE_TAG}"
+            echo ""
+            echo "- digest: \`${digest}\`"
+            echo "- size: $((size / 1024 / 1024)) MiB"
+            echo "- tags pushed: \`latest\`, \`${IMMUTABLE_TAG}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

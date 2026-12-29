@@ -1,0 +1,35 @@
+---
+# Prune old hurunagus-omarchy versions from GHCR.
+#
+# Each publish pushes the same image under :latest and a dated
+# :YYYYMMDD-<sha> tag -- GHCR records that as ONE version with two tags -- so
+# ignoring ^latest$ protects the current version and a prune can never leave
+# :latest dangling. min-versions-to-keep: 6 keeps the newest six versions.
+#
+# Runs after the Tuesday weekly build so it prunes right after a new version
+# lands, plus manual dispatch.
+name: Prune old image versions
+
+on:
+  schedule:
+    - cron: '17 8 * * 2' # Tuesdays 08:17 UTC, ~2h after the weekly build
+  workflow_dispatch:
+
+jobs:
+  prune:
+    name: Delete old hurunagus-omarchy versions
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Delete old package versions
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
+        with:
+          owner: wegweg7979
+          package-name: hurunagus-omarchy
+          package-type: container
+          min-versions-to-keep: 6
+          ignore-versions: '^latest$'

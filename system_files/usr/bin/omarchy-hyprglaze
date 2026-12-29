@@ -1,0 +1,749 @@
+#!/bin/bash
+
+# omarchy:summary=Shader wallpaper (hyprglaze): on/off, monitor scoping, settings
+# omarchy:args=<on|off|toggle|status|get|set|shaders> [...]
+# omarchy:examples=omarchy hyprglaze on | omarchy hyprglaze set shader nebula | omarchy hyprglaze shaders --json
+
+# hyprglaze renders a GLSL shader wallpaper on the background layer and reacts to
+# windows, the cursor and music. It is NOT a wallpaper replacement: it draws on
+# wlr-layer-shell above Omarchy's own background surface, which keeps rendering
+# underneath untouched. That is what makes turning it off clean -- stopping the
+# daemon reverts the desktop instantly, byte-for-byte, with nothing to restore.
+#
+# The one thing a stop does NOT undo on its own: at startup hyprglaze installs a
+# small Lua watcher into the compositor's Lua VM (that is how it gets window
+# geometry mid-drag). Killing the daemon leaves that watcher ticking -- a 16 ms
+# timer and a ~2 s heartbeat -- because only a config reload recreates the Lua
+# state. Measured on Hyprland 0.56.2: with the daemon gone the compositor still
+# emitted hg:* events, and after `hyprctl reload` it emitted none. So `off` stops
+# the instances AND reloads -- but only once the LAST instance is gone, because
+# instances still running would not get the watcher reinstalled until restarted.
+# A daemon started after a reload re-installs the watcher by itself, which is
+# why `on` needs no reload.
+#
+# Units are the ones the hyprglaze package ships: hyprglaze@<connector>.service,
+# one instance per monitor, WantedBy=graphical-session.target. That target IS
+# reached on Hurunagus (uwsm starts the session), so the units really do start at
+# login -- unlike the direct-start Hyprland setups the upstream README warns
+# about. Connector names are per-machine, so `on` enables the monitors that are
+# connected right now and leaves the ones that are not to be added later.
+#
+# Settings live in ONE file, ~/.config/hypr/hyprglaze.toml, which every instance
+# watches with inotify and hot-reloads: writing a key is enough, no restart, no
+# per-monitor duplication. The keys exposed here -- effect, shader, theme, music,
+# speed -- are the ones worth a switch in a panel:
+#
+#   set effect <name>   the built-in GLSL effect (validated against the daemon's
+#                       list). ALSO clears the `shader` override, atomically: a
+#                       built-in effect only ever renders its own fragment, and
+#                       a stale override left behind is why "pick an effect"
+#                       looks dead.
+#   set shader <name>   a custom fragment. <name> is a file (path, or a stem in
+#                       ~/.local/share/hyprglaze/shaders or the packaged shaders
+#                       dir), `effect:<name>` for a built-in effect (same as set
+#                       effect), or `default` to clear the override and return to
+#                       the effect's own shader. hyprglaze reads the value as a
+#                       path and an empty value means "no override".
+#   set theme <name>    the Gogh colour scheme (upstream's own --set-theme writes it)
+#   set music on|off    audio reactivity, for the section the current effect reads
+#                       (music is per-section upstream: `--all` writes every
+#                       section that honours it)
+#   set speed <v|default>  per-effect pace; the range/unit is the effect's own
+#                       (see hyprglaze-conf get --json -> speed_spec). Refused
+#                       for effects that do not read `speed` at all.
+#
+# `shaders` lists everything the picker can offer: the user's own .frag files and
+# the built-in effects. Every row's `value` is accepted by BOTH `set shader` and
+# `set effect` (`effect:<name>` rows pick the built-in effect; file rows pick the
+# fragment).
+#
+# The file is edited line by line and atomically by hyprglaze-conf, which keeps
+# the user's comments and spacing intact -- never regenerate the file wholesale.
+#
+# Env overrides (mainly for testing):
+#   HYPRGLAZE_UNIT      unit prefix        (default hyprglaze@)
+#   HYPRGLAZE_MONITORS  monitor list       (default: hyprctl -j monitors)
+#   HYPRGLAZE_SYSTEMCTL systemctl          (default systemctl)
+#   HYPRGLAZE_HYPRCTL   hyprctl            (default hyprctl)
+#   HYPRGLAZE_CONF      settings helper    (default hyprglaze-conf)
+#   HYPRGLAZE_BIN       the daemon binary  (default hyprglaze)
+
+set -euo pipefail
+
+UNIT="${HYPRGLAZE_UNIT:-hyprglaze@}"
+SYSTEMCTL="${HYPRGLAZE_SYSTEMCTL:-systemctl}"
+HYPRCTL="${HYPRGLAZE_HYPRCTL:-hyprctl}"
+CONF="${HYPRGLAZE_CONF:-hyprglaze-conf}"
+BIN="${HYPRGLAZE_BIN:-hyprglaze}"
+
+action="${1:-status}"
+shift || true
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-hyprglaze <command> [args]
+
+Wallpaper state:
+  on [monitor...]    Start (and enable at login) an instance per connected
+                     monitor, or only on the monitors named.
+  off [monitor]      Stop the instances (all, or one), disable them, then reload
+                     the Hyprland config once the last instance is gone, so the
+                     Lua watcher the daemon injects is dropped with the Lua
+                     state. The Omarchy wallpaper is untouched and reappears
+                     immediately.
+  toggle [monitor]   on if nothing is running, off if anything is.
+  status [--json]    Instances, the compositor's layer surface, and the settings.
+
+Settings (hot-reloaded by every running instance):
+  get [--json]       The effective effect, shader, theme, speed and music.
+  shaders [--json]   The selectable shaders: the user's .frag files and the
+                     built-in effects. A row's value is accepted by both
+                     `set shader` and `set effect`.
+  set effect <name>  One of the daemon's effects (`hyprglaze --list-effects`).
+                     Clears any custom `shader` override, so the built-in effect
+                     actually renders.
+  set shader <name>  A custom fragment (a path, or a stem found in
+                     ~/.local/share/hyprglaze/shaders or /usr/share/hyprglaze/
+                     shaders), `effect:<name>` for a built-in effect, or
+                     `default` to clear the override.
+  set theme <name>   One of the Gogh schemes (`hyprglaze --list-themes`).
+  set music on|off   Audio reactivity for the current effect's section.
+                     --all writes every section that honours music; --section
+                     <name> targets one explicitly.
+  set speed <v|default>  Per-effect speed. The valid range is the effect's own
+                     (listed by get --json -> speed_spec); `default` removes the
+                     override. Effects that do not read `speed` are refused.
+EOF
+}
+
+if ((EUID == 0)); then
+  echo "Error: This script should not be run as root" >&2
+  exit 1
+fi
+
+case "$action" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  on | off | toggle | status | get | set | shaders) ;;
+  *)
+    echo "${0##*/}: unknown action: $action" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Only the actions that touch systemd demand systemctl; get/set/shaders work from
+# a plain shell without a user session.
+require_systemctl() {
+  if ! have "$SYSTEMCTL"; then
+    echo "Error: $SYSTEMCTL not found" >&2
+    exit 1
+  fi
+}
+
+require_jq() {
+  if ! have jq; then
+    echo "Error: jq not found" >&2
+    exit 1
+  fi
+}
+
+# --------------------------------------------------------------- units + state
+
+# Every instance systemd knows about (running, failed, inactive), as
+# "unit<TAB>active<TAB>sub" from ONE `list-units --output=json` call -- not an
+# is-active fork per unit, which is what made a 4 s poll expensive.
+instances_state() {
+  require_jq
+  "$SYSTEMCTL" --user list-units --all --type=service --plain --no-legend --output=json \
+    "${UNIT}*" 2>/dev/null \
+    | jq -r '.[] | [(.unit // ""), (.active // "unknown"), (.sub // "unknown")] | @tsv' 2>/dev/null \
+    || true
+}
+
+# Instances by name only (unit prefix stripped).
+instances() {
+  instances_state | cut -f1 | sed 's/\.service$//' | sort -u
+}
+
+# Every non-disabled output the compositor currently has. A monitor that is off
+# (or gone) must not get an instance: hyprglaze exits non-zero when its pinned
+# output disappears, and the unit's retry loop would just spin.
+monitors() {
+  if [[ -n ${HYPRGLAZE_MONITORS:-} ]]; then
+    # shellcheck disable=SC2086 # space-separated override list by design
+    printf '%s\n' $HYPRGLAZE_MONITORS
+    return
+  fi
+  if ! have "$HYPRCTL"; then
+    echo "Error: $HYPRCTL not found (run this inside the Hyprland session)" >&2
+    exit 1
+  fi
+  require_jq
+  "$HYPRCTL" -j monitors | jq -r '.[] | select(.disabled == false) | .name'
+}
+
+# The monitors a command was pointed at: the arguments when given, else every
+# connected one. A named monitor must actually be connected, or the caller gets
+# the list instead of a unit that will never come up.
+target_monitors() {
+  if (($# == 0)); then
+    monitors
+    return
+  fi
+  local connected wanted
+  connected="$(monitors)"
+  for wanted in "$@"; do
+    if ! grep -qx "$wanted" <<<"$connected"; then
+      echo "Error: no connected monitor named '$wanted'" >&2
+      echo "       connected: $(tr '\n' ' ' <<<"$connected")" >&2
+      exit 1
+    fi
+    printf '%s\n' "$wanted"
+  done
+}
+
+# The instances a command was pointed at: one unit when a monitor is named, else
+# everything systemd knows about. A named monitor with no instance reports so
+# rather than inventing a "stopped" line for a unit that never ran.
+target_instances() {
+  if (($# == 0)); then
+    instances
+    return
+  fi
+  local mon running
+  running="$(instances)"
+  for mon in "$@"; do
+    if grep -qx "${UNIT}${mon}" <<<"$running"; then
+      printf '%s\n' "${UNIT}${mon}"
+    else
+      echo "hyprglaze: nothing running on $mon" >&2
+    fi
+  done
+}
+
+unit_active() {
+  "$SYSTEMCTL" --user is-active --quiet "$1"
+}
+
+# Template units restart on failure (StartLimitIntervalSec=0), so give a monitor
+# that is briefly away a moment to come up: 40 x 0.2s.
+wait_for_active() {
+  local unit="$1" i
+  for ((i = 0; i < 40; i++)); do
+    unit_active "$unit" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+explain_unit_failure() {
+  local unit="$1" state
+  state="$("$SYSTEMCTL" --user show -p Result -p ExecMainStatus "$unit" 2>/dev/null | tr '\n' ' ')"
+  [[ -n ${state// /} ]] && echo "    unit state: $state"
+  if have journalctl; then
+    journalctl --user -u "$unit" --no-pager --lines=6 2>/dev/null | tail -6 | sed 's/^/    /'
+  fi
+}
+
+package_present() {
+  "$SYSTEMCTL" --user list-unit-files "${UNIT}*.service" --no-legend 2>/dev/null | grep -q .
+}
+
+# Does the compositor currently show a hyprglaze layer surface? A cheap, direct
+# read of the thing the user cares about, rather than inferring it from units.
+layer_present() {
+  have "$HYPRCTL" || return 1
+  "$HYPRCTL" layers 2>/dev/null | grep -q 'namespace: hyprglaze'
+}
+
+# ------------------------------------------------------------- on / off / toggle
+
+do_on() {
+  require_systemctl
+  if ! package_present; then
+    echo "Error: no ${UNIT}<monitor>.service units installed -- is the hyprglaze package present?" >&2
+    exit 1
+  fi
+  local mon started=0 failed=0 targets
+  # Resolve the target list in THIS shell: a failure inside the loop's process
+  # substitution would only end the subshell, so an unconnected monitor name
+  # would be reported and then quietly ignored (exit 0).
+  targets="$(target_monitors "$@")" || exit 1
+  while read -r mon; do
+    [[ -z $mon ]] && continue
+    if unit_active "${UNIT}${mon}.service"; then
+      echo "already running: ${UNIT}${mon}.service"
+      continue
+    fi
+    # A previous crash leaves the unit failed; clear that so this is a real
+    # attempt rather than a replay of the old state.
+    "$SYSTEMCTL" --user reset-failed "${UNIT}${mon}.service" 2>/dev/null || true
+    # Capture a failure per monitor instead of letting `set -e` abort the loop
+    # and leave the remaining monitors untouched.
+    if ! "$SYSTEMCTL" --user enable --now "${UNIT}${mon}.service"; then
+      echo "FAILED: ${UNIT}${mon}.service could not be enabled" >&2
+      explain_unit_failure "${UNIT}${mon}.service"
+      failed=$((failed + 1))
+      continue
+    fi
+    if wait_for_active "${UNIT}${mon}.service"; then
+      echo "started: ${UNIT}${mon}.service"
+      started=$((started + 1))
+    else
+      echo "FAILED: ${UNIT}${mon}.service is not running" >&2
+      explain_unit_failure "${UNIT}${mon}.service"
+      failed=$((failed + 1))
+    fi
+  done <<<"$targets"
+
+  if ((failed > 0)); then
+    echo "hyprglaze: $started started, $failed failed -- the unit's own output is above." >&2
+    exit 1
+  fi
+  if ((started == 0)); then
+    echo "hyprglaze: nothing to start (already running on every target monitor)"
+  else
+    echo "hyprglaze: $started instance(s) up. Off: ${0##*/} off"
+  fi
+}
+
+do_off() {
+  require_systemctl
+  local found=0 failed=0 name targets remaining
+  # See do_on: resolve in this shell so an error is not swallowed by a subshell.
+  targets="$(target_instances "$@")" || exit 1
+  while read -r name; do
+    [[ -z $name ]] && continue
+    found=$((found + 1))
+    if "$SYSTEMCTL" --user disable --now "$name.service"; then
+      echo "stopped: $name.service"
+    else
+      echo "FAILED to stop: $name.service" >&2
+      failed=$((failed + 1))
+    fi
+    # Clear any failed/restart-loop state the unit accumulated, so the next
+    # start is a clean attempt and `status` does not keep showing a failure.
+    "$SYSTEMCTL" --user reset-failed "$name.service" 2>/dev/null || true
+  done <<<"$targets"
+
+  if ((found == 0)); then
+    echo "hyprglaze: nothing running (no reload: nothing to undo)"
+    if ((failed > 0)); then exit 1; fi
+    return
+  fi
+
+  # Reloading drops the injected Lua watcher (and every instance's state). If
+  # some instance is still running -- a scoped `off <monitor>` with another
+  # monitor still on -- skip it: those instances would lose the watcher until
+  # restarted.
+  remaining="$(instances_state | awk -F'\t' '$2 == "active" {n++} END {print n + 0}')"
+  if ((remaining > 0)); then
+    echo "hyprglaze: $remaining instance(s) still running -- skipping the Hyprland reload"
+    if ((failed > 0)); then exit 1; fi
+    return
+  fi
+
+  if have omarchy-restart-hyprctl; then
+    omarchy-restart-hyprctl >/dev/null 2>&1 || true
+    echo "reloaded the Hyprland config (omarchy-restart-hyprctl)"
+  elif have "$HYPRCTL"; then
+    "$HYPRCTL" reload >/dev/null 2>&1 || true
+    echo "reloaded the Hyprland config"
+  fi
+
+  if layer_present; then
+    echo "warning: a hyprglaze layer surface is still mapped" >&2
+    exit 1
+  fi
+  if ((failed > 0)); then exit 1; fi
+  echo "hyprglaze off: the Omarchy wallpaper is back (nothing to restore)."
+}
+
+# ------------------------------------------------------------------ settings
+
+require_conf() {
+  if ! have "$CONF"; then
+    echo "Error: $CONF not found -- it ships with this image (system_files/usr/bin/hyprglaze-conf)" >&2
+    exit 1
+  fi
+}
+
+# Where a custom fragment can live, in resolution order: the user's own shaders
+# first (a stem shadows a packaged one of the same name), then the package's.
+shader_dirs() {
+  printf '%s\n' \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/hyprglaze/shaders" \
+    "${HYPRGLAZE_SHADER_DIR:-/usr/share/hyprglaze/shaders}"
+}
+
+# Turn whatever the caller typed into an ABSOLUTE file path hyprglaze will load
+# (its CWD is not ours, so a relative path would resolve somewhere else): an
+# existing path canonicalised, else a name resolved against the shader dirs.
+resolve_shader() {
+  local name="$1" dir f
+  if [[ -f $name ]]; then
+    readlink -f -- "$name"
+    return 0
+  fi
+  while read -r dir; do
+    for f in "$dir/$name" "$dir/$name.frag"; do
+      if [[ -f $f ]]; then
+        readlink -f -- "$f"
+        return 0
+      fi
+    done
+  done < <(shader_dirs)
+  echo "${0##*/}: no custom shader named '$name'" >&2
+  echo "       looked in: $(shader_dirs | tr '\n' ' ')" >&2
+  echo "       (list them with: ${0##*/} shaders)" >&2
+  return 1
+}
+
+# The user's own .frag files as picker rows. The packaged shaders are NOT listed
+# here: each one belongs to an effect and only renders with that effect's
+# uniforms, so they are reached through `set effect` and appear in `shaders` as
+# the built-in rows instead of as bare files.
+custom_shaders_json() {
+  require_jq
+  local dir f out='[]'
+  dir="$(shader_dirs | head -1)"
+  if [[ -d $dir ]]; then
+    for f in "$dir"/*.frag; do
+      [[ -f $f ]] || continue
+      out="$(jq -c --arg v "$f" --arg lbl "$(basename "${f%.frag}")" \
+        '. + [{value: $v, label: $lbl, description: "custom shader"}]' <<<"$out")"
+    done
+  fi
+  printf '%s\n' "$out"
+}
+
+builtin_shaders_json() {
+  have "$BIN" || { printf '[]\n'; return; }
+  "$BIN" --list-effects 2>/dev/null | jq -R -s '
+    split("\n") | map(select(length > 0))
+    | map({value: ("effect:" + .), label: ., description: "built-in effect"})' 2>/dev/null || printf '[]\n'
+}
+
+# Everything a picker should offer, custom files first (they are the point) then
+# the built-in effects. A row's `value` is accepted by both `set shader` and
+# `set effect`.
+all_shaders_json() {
+  require_jq
+  jq -nc --argjson custom "$(custom_shaders_json)" --argjson builtin "$(builtin_shaders_json)" \
+    '$custom + $builtin'
+}
+
+do_shaders() {
+  require_jq
+  local json
+  json="$(all_shaders_json)"
+  if [[ ${1:-} == --json ]]; then
+    printf '%s\n' "$json"
+  else
+    jq -r '.[] | "\(.value)\t\(.label)\t\(.description)"' <<<"$json"
+  fi
+}
+
+# Validate a name against one of the daemon's own lists, so a typo is refused
+# here instead of being written and silently ignored by the config parser.
+in_list() {
+  local needle="$1" list
+  shift
+  if ! have "$BIN"; then
+    echo "Error: $BIN not found -- cannot validate the name" >&2
+    exit 1
+  fi
+  list="$("$BIN" "$@" 2>/dev/null || true)"
+  if [[ -z $list ]]; then
+    echo "Error: $BIN $* returned nothing" >&2
+    exit 1
+  fi
+  if ! grep -qxF "$needle" <<<"$list"; then
+    echo "Error: '$needle' is not in $BIN $*" >&2
+    echo "       (closest: $(grep -iF "${needle:0:3}" <<<"$list" | head -3 | tr '\n' ' '))" >&2
+    exit 1
+  fi
+}
+
+do_get() {
+  require_conf
+  if [[ ${1:-} == --json ]]; then
+    "$CONF" get --json
+  else
+    "$CONF" get
+  fi
+}
+
+do_set() {
+  require_conf
+  if (($# == 0)); then
+    echo "${0##*/}: set needs a key: effect | shader | theme | music | speed" >&2
+    exit 2
+  fi
+  local key="$1" cfg section value
+  shift
+  cfg="$("$CONF" get --json 2>/dev/null || true)"
+  section="$(jq -r '.section // empty' <<<"$cfg" 2>/dev/null || true)"
+
+  case "$key" in
+    effect)
+      if (($# == 0)); then
+        echo "${0##*/}: set effect needs a name" >&2
+        exit 2
+      fi
+      in_list "$1" --list-effects
+      # One atomic write: built-in effect + cleared override never appear
+      # half-applied to the daemon's file watcher.
+      "$CONF" set-many "effect=$1" shader= >/dev/null
+      echo "effect: $1  (built-in shader; custom override cleared — hot-reloaded)"
+      ;;
+    shader)
+      if (($# == 0)); then
+        echo "${0##*/}: set shader needs a name (a .frag file/stem, effect:<name>, or 'default')" >&2
+        exit 2
+      fi
+      case "$1" in
+        "" | default | none | builtin | built-in)
+          "$CONF" set shader "" >/dev/null
+          echo "shader: the effect's own (override cleared — hot-reloaded)"
+          ;;
+        effect:*)
+          local name="${1#effect:}"
+          in_list "$name" --list-effects
+          "$CONF" set-many "effect=$name" shader= >/dev/null
+          echo "effect: $name  (built-in shader; custom override cleared — hot-reloaded)"
+          ;;
+        *)
+          local path
+          path="$(resolve_shader "$1")" || exit 1
+          "$CONF" set shader "$path" >/dev/null
+          echo "shader: $path  (hot-reloaded by every instance)"
+          ;;
+      esac
+      ;;
+    speed)
+      # Two speeds exist: the effect's own [section] speed (built-in
+      # fragments only) and the top-level shader-clock multiplier (custom
+      # `shader` fragments). While a custom override is set, the override
+      # wins: its section value never reaches the fragment, so `set speed`
+      # writes/unsets the TOP-LEVEL key. Otherwise it writes the section,
+      # exactly as before. Range comes from get --json (speed_spec /
+      # shader_speed_spec); refuse out-of-range like every other key.
+      if (($# == 0)); then
+        echo "${0##*/}: set speed needs a number or 'default'" >&2
+        exit 2
+      fi
+      local target spec min max default unit
+      target="$(jq -r '.effective_speed_target // "section"' <<<"$cfg" 2>/dev/null || echo section)"
+      if [[ "$target" == top ]]; then
+        spec="$(jq -c '.shader_speed_spec // empty' <<<"$cfg" 2>/dev/null || true)"
+      else
+        if [[ -z $section ]]; then
+          # get --json failed (e.g. unparseable hyprglaze.toml): writing with an
+          # empty section would create a junk [] section, so refuse loudly.
+          echo "${0##*/}: set speed cannot tell which section the current effect uses" >&2
+          exit 1
+        fi
+        spec="$(jq -c '.speed_spec // empty' <<<"$cfg" 2>/dev/null || true)"
+      fi
+      if [[ -z $spec || $spec == null ]]; then
+        if [[ "$target" == top ]]; then
+          echo "${0##*/}: set speed: no shader-speed spec available" >&2
+        else
+          echo "${0##*/}: effect '$section' has no speed setting (it ignores the speed key)" >&2
+        fi
+        exit 1
+      fi
+      min="$(jq -r '.min' <<<"$spec")"
+      max="$(jq -r '.max' <<<"$spec")"
+      default="$(jq -r '.default' <<<"$spec")"
+      unit="$(jq -r '.unit // ""' <<<"$spec")"
+      value="$1"
+      case "$value" in
+        "" | default | none | builtin | built-in)
+          # Drop the override: back to the built-in pace. Go through
+          # hyprglaze-conf (scoped, atomic) -- this branch must then leave:
+          # falling through would re-validate "default" as a number below.
+          if [[ "$target" == top ]]; then
+            "$CONF" unset speed >/dev/null
+            echo "speed: using shader clock at real time ($default${unit:+ $unit}) (top-level override cleared)"
+          else
+            "$CONF" unset speed --section "$section" >/dev/null
+            echo "speed: using $section's own built-in value ($default${unit:+ $unit}) (override cleared)"
+          fi
+          return 0
+          ;;
+      esac
+      if ! grep -qE '^[0-9]+(\.[0-9]+)?$' <<<"$value"; then
+        echo "${0##*/}: set speed: '$value' isn't a plain number in $min..$max${unit:+ $unit}" >&2
+        exit 2
+      fi
+      if ! awk -v v="$value" -v lo="$min" -v hi="$max" \
+        'BEGIN { exit !(v + 0 >= lo + 0 && v + 0 <= hi + 0) }'; then
+        if [[ "$target" == top ]]; then
+          echo "${0##*/}: set speed for the shader clock takes $min..$max${unit:+ $unit}, got '$value'" >&2
+        else
+          echo "${0##*/}: set speed for '$section' takes $min..$max${unit:+ $unit}, got '$value'" >&2
+        fi
+        exit 1
+      fi
+      if [[ "$target" == top ]]; then
+        "$CONF" set speed "$value" --shader >/dev/null
+        echo "speed: $value${unit:+ $unit}  [shader clock]  (hot-reloaded by every instance)"
+      else
+        "$CONF" set speed "$value" --section "$section" >/dev/null
+        echo "speed: $value${unit:+ $unit}  [$section]  (hot-reloaded by every instance)"
+      fi
+      ;;
+    theme)
+      if (($# == 0)); then
+        echo "${0##*/}: set theme needs a name" >&2
+        exit 2
+      fi
+      in_list "$1" --list-themes
+      # Upstream owns this key and ships the writer, so use it; the running
+      # instances pick the file up through their own watcher either way.
+      if have "$BIN"; then
+        "$BIN" --set-theme "$1" >/dev/null 2>&1 || {
+          echo "Error: $BIN --set-theme failed" >&2
+          exit 1
+        }
+      else
+        "$CONF" set theme "$1" >/dev/null
+      fi
+      echo "theme: $1  (hot-reloaded by every instance)"
+      ;;
+    music)
+      if (($# == 0)); then
+        echo "${0##*/}: set music needs on or off" >&2
+        exit 2
+      fi
+      local value="$1"
+      shift
+      case "$value" in
+        on | off | true | false) ;;
+        *)
+          echo "${0##*/}: set music takes on|off, not '$value'" >&2
+          exit 2
+          ;;
+      esac
+      "$CONF" set music "$value" "$@"
+      ;;
+    *)
+      echo "${0##*/}: unknown setting '$key' (effect | shader | theme | music | speed)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+# -------------------------------------------------------------------- status
+
+do_toggle() {
+  require_systemctl
+  # Scoped: flip each named monitor on its own, so a bar click on one screen does
+  # not disturb the other. Unscoped: off when anything is running, else on.
+  local mon
+  if (($# > 0)); then
+    for mon in "$@"; do
+      if unit_active "${UNIT}${mon}.service"; then
+        do_off "$mon"
+      else
+        do_on "$mon"
+      fi
+    done
+    return
+  fi
+  # "Running" means an *active* instance, exactly as the panel's master
+  # switch sees it -- a failed-but-known unit recovers via `on` (reset-failed
+  # + enable) instead of being switched "off" again.
+  require_jq
+  if [[ $(instances_state | awk -F'\t' '$2 == "active" {n++} END {print n + 0}') -gt 0 ]]; then
+    do_off
+  else
+    do_on
+  fi
+}
+
+status_json() {
+  require_systemctl
+  local cfg='{}' layer=false items='' unit st sub mons='[]' mon
+  if have "$CONF"; then
+    cfg="$("$CONF" get --json 2>/dev/null || echo '{}')"
+  fi
+  layer_present && layer=true
+  # The connected monitors as well as the instances: a panel renders a switch
+  # per screen, including the ones with nothing running on them yet.
+  if (have "$HYPRCTL" && have jq) || [[ -n ${HYPRGLAZE_MONITORS:-} ]]; then
+    local mon_list
+    mon_list="$(monitors 2>/dev/null || true)"
+    if [[ -n $mon_list ]]; then
+      mons="$(printf '%s\n' "$mon_list" | jq -R -s 'split("\n") | map(select(length > 0))' 2>/dev/null || echo '[]')"
+    fi
+  fi
+  while IFS=$'\t' read -r unit st sub; do
+    [[ -z $unit ]] && continue
+    mon="${unit#"$UNIT"}"
+    mon="${mon%.service}"
+    items+="$(jq -nc --arg monitor "$mon" --arg unit "$unit" --arg state "$st" --arg sub "$sub" \
+      --argjson active "$([[ $st == active ]] && echo true || echo false)" \
+      '{monitor: $monitor, unit: $unit, active: $active, state: $state, sub: $sub}'),"
+  done < <(instances_state)
+  jq -nc --argjson cfg "$cfg" --argjson layer "$layer" --argjson instances "[${items%,}]" \
+    --argjson monitors "$mons" \
+    --argjson installed "$(have "$BIN" && echo true || echo false)" \
+    '$cfg + {installed: $installed, layer: $layer, monitors: $monitors, instances: $instances}'
+}
+
+do_status() {
+  require_systemctl
+  if [[ ${1:-} == --json ]]; then
+    status_json
+    return
+  fi
+  local unit st sub
+  if [[ -z $(instances_state) ]]; then
+    echo "hyprglaze: off (no instances)"
+  else
+    echo "hyprglaze: instances"
+    while IFS=$'\t' read -r unit st sub; do
+      [[ -z $unit ]] && continue
+      printf '  %s  %s\n' "${unit%.service}" "$st"
+    done < <(instances_state)
+  fi
+
+  if have "$HYPRCTL"; then
+    if layer_present; then
+      echo "  compositor: hyprglaze layer surface present"
+    else
+      echo "  compositor: no hyprglaze layer surface"
+    fi
+  fi
+
+  if have "$CONF"; then
+    local cfg
+    cfg="$("$CONF" get --json 2>/dev/null || true)"
+    if [[ -n $cfg ]]; then
+      printf '  settings:   effect=%s shader=%s theme=%s speed=%s music=%s\n' \
+        "$(jq -r '.effect' <<<"$cfg")" \
+        "$(jq -r 'if (.shader // "") == "" then "(effect default)" else (.shader | split("/") | last) end' <<<"$cfg")" \
+        "$(jq -r '.theme // "(default)"' <<<"$cfg")" \
+        "$(jq -r 'if .speed == null then "(default)" else (.speed | tonumber | tostring) end' <<<"$cfg")" \
+        "$(jq -r 'if .music == null then "on (default)" else (if .music then "on" else "off" end) end' <<<"$cfg")"
+    fi
+  fi
+}
+
+case "$action" in
+  on) do_on "$@" ;;
+  off) do_off "$@" ;;
+  status) do_status "$@" ;;
+  get) do_get "$@" ;;
+  set) do_set "$@" ;;
+  shaders) do_shaders "$@" ;;
+  toggle) do_toggle "$@" ;;
+esac

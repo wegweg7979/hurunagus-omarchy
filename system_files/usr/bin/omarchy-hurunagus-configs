@@ -1,0 +1,394 @@
+#!/bin/bash
+
+# omarchy:summary=Reload the Hurunagus look and feel (shell, bar, terminals, theme)
+# omarchy:args=[--plan] [--no-theme] [--no-reload]
+# omarchy:examples=omarchy hurunagus configs | omarchy hurunagus configs --plan
+
+# Hurunagus's answer to omarchy-reinstall-configs.
+#
+# omarchy-reinstall-configs replays /etc/skel over $HOME, and /etc/skel is the
+# tree this image ships -- Omarchy's defaults plus the settings Hurunagus
+# deliberately does differently. That makes it an all-or-nothing reset: it also
+# rewrites the Omarchy defaults the user has since tuned themselves.
+#
+# This command replays ONLY the Hurunagus deltas, from the payload baked into
+# the image at /usr/share/hurunagus/config:
+#
+#   .config/omarchy/shell.json                bar at the bottom and opaque,
+#                                             five workspace numbers on the
+#                                             left (huru.workspaces), media
+#                                             in the centre, idle 300/900, Power
+#                                             profile widget on the right, no
+#                                             agents widget (the agent panel
+#                                             earns nothing on these boxes),
+#                                             no
+#                                             world clock, the Huru Calendar icon
+#                                             next to the clock, the retro weather
+#                                             pill beside it, the shader wallpaper
+#                                             widget next to the Display widget
+#                                             (dan.display, the omarchy.monitor
+#                                             fork), clock as "ddd d MMM HH:mm",
+#                                             dock hidden
+#   .config/omarchy/shell.toml                shell base-size 18, bar height 30
+#   .config/omarchy/plugins/thord.powerprofile the CPU power profile bar widget
+#   .config/omarchy/plugins/huru.workspaces   Workspaces, stripped: five plain
+#                                             digits per monitor, from that
+#                                             monitor's own block of Hyprland ids
+#                                             (see default/hypr/
+#                                             monitor-workspaces.lua). No layout
+#                                             glyph in place of the active
+#                                             number, no window state, no
+#                                             open-window or minimized rows, and
+#                                             nothing that grows or shrinks the
+#                                             row -- the stock widget draws the
+#                                             whole block and the glyph, and the
+#                                             pre-4.5 clone it replaces drew 1-5
+#                                             plus every open workspace of BOTH
+#                                             monitors
+#   .config/omarchy/plugins/thord.workspaces  Workspaces plus, shipped but NOT in
+#                                             the bar: the pre-4.5 third-party
+#                                             clone (MIT: McNutty/
+#                                             omarchy-workspaces) that answers a
+#                                             question the 4.5 block model no
+#                                             longer asks. Handy on a machine
+#                                             that already runs it; the bar
+#                                             names huru.workspaces instead
+#   .config/omarchy/plugins/huru.calendar     the iCloud agenda bar widget
+#                                             (reads the hcal daemon over IPC;
+#                                             sits beside the clock)
+#   .config/omarchy/plugins/dan.weather       the weather pill and its retro detail
+#                                             popup -- an Omarchy widget clone, so
+#                                             it keeps the stock moduleName and
+#                                             takes the stock widget's slot
+#   .config/omarchy/plugins/dan.weatherboard  the full-screen retro weather board,
+#                                             a panel with no bar slot of its own:
+#                                             reached from Trigger > Weather board
+#   .config/omarchy/plugins/dan.display       the Display bar widget: Omarchy's
+#                                             omarchy.monitor fork, adding a
+#                                             per-display power section (turn one
+#                                             screen off or back on via
+#                                             hyprctl eval, the last one
+#                                             protected). Stock monitor has no
+#                                             such row, so this is a fork and not
+#                                             a duplicate
+#   .config/omarchy/plugins/huru.hyprglaze    the shader wallpaper bar widget
+#                                             (hyprglaze state, per-monitor
+#                                             on/off, the shader picker, the
+#                                             current effect's speed, theme and
+#                                             audio reactivity; drives
+#                                             omarchy-hyprglaze)
+#   .config/omarchy/plugins/huru.fleet        the full-screen retro fleet board:
+#                                             every box's health, image and
+#                                             deployment state and network, a
+#                                             panel with no bar slot of its own,
+#                                             reached from Trigger > Fleet board;
+#                                             its data comes from the fleet probe
+#                                             below
+#   .config/omarchy/extensions/omarchy-menu.jsonc  System > Power profile picker,
+#                                             System > Rebase to another variant
+#                                             (hurubase, via the wrapper below),
+#                                             Trigger > Weather board,
+#                                             Trigger > Fleet board,
+#                                             Setup > OmaControl
+#
+# OmaControl is NOT in this payload any more: it is its own Quickshell app,
+# installed from the wegweg7979/omacontrol COPR by build_files/build.sh, so the
+# settings window and its launcher entry come from the package and the menu row
+# above points at the app rather than a bar plugin.
+#   .local/bin/omarchy-hurunagus-rebase       System > Rebase to another variant:
+#                                             gives hurubase the terminal its
+#                                             prompts need, and fetches hurubase
+#                                             into ~/.cache when missing
+#   .config/omarchy/branding/screensaver.txt  HURUNAGUS idle screensaver art
+#   .config/omarchy/themes/<slug>             nine wallpaper themes, one per
+#                                             colour world: gantry, voltage,
+#                                             foundry, synth, prism, workbench,
+#                                             canopy, glacier, iris. colors.toml
+#                                             only -- every other themed config
+#                                             is rendered from it -- plus a
+#                                             backgrounds/ of absolute symlinks
+#                                             into /usr/share/backgrounds/
+#                                             hurunagus, so the payload carries
+#                                             no megabytes of wallpaper. `bg
+#                                             next` therefore cycles inside one
+#                                             palette instead of dragging a cold
+#                                             theme over a warm photo
+#   .config/foot/foot.ini                     translucent foot (alpha 0.8)
+#   .local/share/hyprglaze/shaders            the shader picker's custom
+#                                             fragments -- aurora, clouds,
+#                                             nebula, wave_ring and the rest.
+#                                             hyprglaze's own effects ship in the
+#                                             package; these are the ones written
+#                                             for this desktop, and the picker
+#                                             lists them from
+#                                             ~/.local/share/hyprglaze/shaders,
+#                                             which is the only place it reads.
+#                                             They use the standard uniforms
+#                                             alone, so each file stands on its
+#                                             own -- no sprites, no includes
+#   .hermes/scripts/fleet-probe.py            the fleet board's data layer: one
+#                                             unprivileged JSON snapshot of every
+#                                             box (the local host read directly,
+#                                             remotes over ssh BatchMode), same
+#                                             hosts list as the morning digest
+#
+# ONE thing the payload needs but deliberately does not carry: the HuruPixel pixel
+# face behind the board's HURU-WX wordmark. A font belongs system-wide, not in one
+# user's $HOME, so the image installs it at /usr/share/fonts/hurunagus/ (see the
+# fc-cache step in build.sh). The board falls back to the shell font when the
+# family is absent, so a machine that loses it degrades rather than breaks.
+#
+# Every other file in $HOME -- including the Omarchy defaults you have edited --
+# is left exactly as it is. Replay only ever writes: a file dropped from the
+# payload stays on a machine that already has it, and is never deleted from
+# $HOME. Monitor layout is deliberately not in the payload: it is the one
+# setting that differs per machine. The generic 1080p rule this image ships
+# stays the untouched /etc/skel default.
+#
+# Per-file policy (the same coexistence contract omedora-seed-config uses):
+#
+#   missing             -> write the Hurunagus file
+#   byte-identical      -> no-op, so re-running is free
+#   exists and differs  -> back up to <path>.pre-hurunagus-<ts>, then write
+#   symlink in payload  -> reproduced as a symlink (never followed); a plain
+#                          file holding the same bytes as the symlink's target
+#                          already counts as unchanged
+#   path with ".."      -> refused
+#
+# Nothing outside $HOME is ever touched, and nothing here is run automatically:
+# this is a command you choose to run, and every file it replaces is recoverable
+# from the backup it prints.
+#
+# Env overrides (mainly for testing):
+#   HURUNAGUS_CONFIGS_DIR  payload tree     (default /usr/share/hurunagus/config)
+#   HURUNAGUS_THEME_CONF   theme+wallpaper  (default /usr/share/hurunagus/theme.conf)
+
+set -euo pipefail
+
+PAYLOAD="${HURUNAGUS_CONFIGS_DIR:-/usr/share/hurunagus/config}"
+THEME_CONF="${HURUNAGUS_THEME_CONF:-/usr/share/hurunagus/theme.conf}"
+
+plan=false
+apply_theme=true
+reload=true
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-hurunagus-configs [--plan] [--no-theme] [--no-reload]
+
+Reload the Hurunagus-specific desktop settings into $HOME, then re-apply the
+theme and wallpaper from /usr/share/hurunagus/theme.conf.
+
+  --plan       Dry run: print what would be created, backed up, or left alone,
+               and write nothing.
+  --no-theme   Seed the config files only; do not re-apply theme or wallpaper.
+  --no-reload  Do not ask the running shell / Hyprland to reload afterwards.
+
+Existing files that differ are backed up to <path>.pre-hurunagus-<timestamp>.
+EOF
+}
+
+while (($#)); do
+  case "$1" in
+    --plan) plan=true ;;
+    --no-theme) apply_theme=false ;;
+    --no-reload) reload=false ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "${0##*/}: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if ((EUID == 0)); then
+  echo "Error: This script should not be run as root" >&2
+  exit 1
+fi
+
+if [[ ! -d $PAYLOAD ]]; then
+  echo "Error: Hurunagus config payload not found at $PAYLOAD" >&2
+  echo "       (is the image intact? expected it from system_files/usr/share/hurunagus/config)" >&2
+  exit 1
+fi
+
+ts="$(date +%s)"
+created=0
+backed_up=0
+unchanged=0
+refused=0
+backed_paths=()
+
+# Stamp a written file so mtime-keyed caches (Quickshell's compiled-QML cache is
+# one) cannot serve an older copy. A payload symlink is stamped on the LINK: the
+# wallpaper symlinks point at /usr/share/backgrounds, and `touch` follows the
+# link into the read-only image, which under `set -e` killed the whole run at the
+# first wallpaper on a machine that did not have them yet.
+stamp() {
+  if [[ -L $1 ]]; then touch -h "$1"; else touch "$1"; fi
+}
+
+# Classify, then write. A payload symlink is reproduced as a symlink; a regular
+# file always ends up a regular file. rm before cp so a symlink sitting at the
+# destination is replaced rather than written through.
+while IFS= read -r -d '' entry; do
+  rel="${entry#"$PAYLOAD"/}"
+
+  if [[ $rel == *..* ]]; then
+    echo "${0##*/}: refusing suspicious payload path: $rel" >&2
+    refused=$((refused + 1))
+    continue
+  fi
+
+  dst="$HOME/$rel"
+
+  # A directory sitting where a payload file belongs: rm -f below would fail
+  # under set -e and kill the replay mid-flight, half-written. Refuse this
+  # entry (counted, reported at the end) and carry on with the rest.
+  if [[ -d $dst && ! -L $dst ]]; then
+    echo "${0##*/}: refusing to replace directory with payload file: $rel" >&2
+    refused=$((refused + 1))
+    continue
+  fi
+
+  action=""
+
+  if [[ -L $entry ]]; then
+    if [[ -L $dst ]] && [[ $(readlink "$dst") == "$(readlink "$entry")" ]]; then
+      action=identical
+    elif [[ -e $entry && -f $dst && ! -L $dst ]] && cmp -s "$entry" "$dst"; then
+      # A plain file with the symlink target's exact bytes: already the same
+      # wallpaper, just not a link yet. Leave it alone rather than back it up.
+      action=identical
+    elif [[ -e $dst || -L $dst ]]; then
+      action=backup
+    else
+      action=create
+    fi
+  elif [[ ! -e $dst && ! -L $dst ]]; then
+    action=create
+  elif [[ -f $dst && ! -L $dst ]] && cmp -s "$entry" "$dst"; then
+    action=identical
+  else
+    action=backup
+  fi
+
+  case "$action" in
+    identical)
+      unchanged=$((unchanged + 1))
+      [[ $plan == true ]] && printf 'identical\t%s\n' "$rel"
+      ;;
+    create)
+      created=$((created + 1))
+      if [[ $plan == true ]]; then
+        printf 'create\t%s\n' "$rel"
+      else
+        mkdir -p "$(dirname "$dst")"
+        rm -f "$dst"
+        cp -a "$entry" "$dst"
+        # cp -a keeps the payload's timestamp, and everything in the image is
+        # stamped 1970 for reproducibility. A file that keeps an old mtime reads
+        # as unchanged to mtime-keyed caches: replacing a plugin's QML this way
+        # left the shell running the OLD compiled component, so a new panel
+        # rendered while the previous version stayed on screen. Content is what
+        # decides `identical` above, so stamping costs nothing on a replay.
+        stamp "$dst"
+      fi
+      ;;
+    backup)
+      backed_up=$((backed_up + 1))
+      backed_paths+=("$rel")
+      if [[ $plan == true ]]; then
+        printf 'backup\t%s\n' "$rel"
+      else
+        mkdir -p "$(dirname "$dst")"
+        # Keep the original's timestamp on the backup: it is the old file's.
+        cp -a "$dst" "$dst.pre-hurunagus-$ts"
+        rm -f "$dst"
+        cp -a "$entry" "$dst"
+        stamp "$dst"
+      fi
+      ;;
+  esac
+done < <(find "$PAYLOAD" -mindepth 1 \( -type f -o -type l \) -print0)
+
+if [[ $plan == true ]]; then
+  printf 'omarchy-hurunagus-configs --plan: would create %d, back up %d, leave %d unchanged' \
+    "$created" "$backed_up" "$unchanged" >&2
+  ((refused > 0)) && printf ', refuse %d' "$refused" >&2
+  printf '\n' >&2
+  echo "would then re-apply the theme and wallpaper from $THEME_CONF" >&2
+  exit 0
+fi
+
+echo "Hurunagus configs: wrote $created, backed up $backed_up, unchanged $unchanged"
+if ((${#backed_paths[@]} > 0)); then
+  echo "  previous versions saved as <file>.pre-hurunagus-$ts:"
+  for rel in "${backed_paths[@]}"; do
+    echo "    $rel"
+  done
+fi
+if ((refused > 0)); then
+  echo "Hurunagus configs: REFUSED $refused payload entry/entries (see above); replay incomplete" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Re-apply the theme and wallpaper
+# ---------------------------------------------------------------------------
+# THEME/BACKGROUND (uppercase) come from sourcing THEME_CONF below; unset
+# safely via the ${THEME:-} guards further down when it is absent/commented.
+if [[ $apply_theme == true && -f $THEME_CONF ]]; then
+  # shellcheck source=/dev/null
+  source "$THEME_CONF"
+fi
+
+if [[ $apply_theme == true ]]; then
+  if [[ -n ${THEME:-} ]] && command -v omarchy-theme-set >/dev/null 2>&1; then
+    echo "Applying theme: $THEME"
+    omarchy-theme-set "$THEME" || echo "warning: could not apply theme '$THEME'; continuing" >&2
+  fi
+
+  # omarchy-theme-set picks the NEXT wallpaper in the theme directory, so set the
+  # intended one explicitly afterwards to make a re-run land in the same place.
+  if [[ -n ${BACKGROUND:-} ]]; then
+    background_path="$HOME/.config/omarchy/backgrounds/$BACKGROUND"
+    [[ $BACKGROUND == /* ]] && background_path="$BACKGROUND"
+
+    if [[ -f $background_path ]] && command -v omarchy-theme-bg-set >/dev/null 2>&1; then
+      echo "Setting background: ${background_path#"$HOME"/}"
+      omarchy-theme-bg-set "$background_path" || echo "warning: could not set background; continuing" >&2
+    else
+      echo "warning: background not found: $background_path" >&2
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Pick the new settings up in the running session
+# ---------------------------------------------------------------------------
+if [[ $reload == true ]]; then
+  # shell.json: ask the running shell to re-read it (never omarchy-refresh-shell,
+  # which would reset shell.json to Omarchy's defaults).
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    if ! omarchy-shell shell reloadConfig >/dev/null 2>&1; then
+      omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # hypr/*.lua: monitors.lua and looknfeel.lua are read at Hyprland config load.
+  if command -v omarchy-restart-hyprctl >/dev/null 2>&1; then
+    omarchy-restart-hyprctl || true
+  elif command -v hyprctl >/dev/null 2>&1; then
+    hyprctl reload >/dev/null 2>&1 || true
+  fi
+fi
+
+echo
+echo "Done. If the bar still shows the old layout, restart the shell: omarchy restart shell"
+echo "foot's translucent background applies to new terminal windows."

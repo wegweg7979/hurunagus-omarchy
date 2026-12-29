@@ -1,0 +1,11 @@
+_build_*
+output
+_build-*/**/
+*.backup*
+* (Copy).*
+__pycache__/
+*.pyc
+*.qcow2
+*.iso
+/output.env
+test/tmp

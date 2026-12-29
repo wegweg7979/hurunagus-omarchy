@@ -1,0 +1,80 @@
+{
+  // Extend the Quickshell Omarchy menu with JSONC.
+  //
+  // IDs are object keys. The parent is inferred from the dotted id, so
+  // "personal.notes" appears under "personal", and "personal" appears on the
+  // root menu. Reuse an existing id to override/extend it.
+  //
+  // Fields:
+  //   icon        Nerd Font glyph shown in the icon column.
+  //   label       Visible row title.
+  //   action      Shell command to run. If omitted, the row is a submenu.
+  //   target      Existing submenu id to open. Use for links/aliases.
+  //   provider    Runtime provider function/command returning JSON rows.
+  //   aliases     alternate `omarchy menu summon <name>` routes; also searchable.
+  //   description Optional subtitle and extra search text.
+  //   when        Shell condition; hide row when it fails.
+  //   checked     Shell condition; append ✓ when it succeeds.
+  //
+  // Examples:
+  // "personal": {"icon":"","label":"Personal"},
+  // "personal.notes": {"icon":"󰎞","label":"Notes","action":"omarchy-launch-editor ~/notes"},
+  // "personal.files": {"icon":"","label":"Files","action":"uwsm-app -- nautilus ~/Documents"},
+  //
+  // Only use provider when a provider_name function or command named "name"
+  // returns JSON rows. Static submenus only need dotted ids.
+  //
+  // Example: replace the default About action by reusing the same id. Existing
+  // fields are kept unless overridden.
+  // "about": {"icon":"","label":"About","action":"omarchy-launch-or-focus-tui \"zsh -c 'fastfetch; read -k 1'\""},
+
+  // CPU power profile picker. The `power-profiles` provider already exists in
+  // the shell (Menu.qml); nothing in the stock menu referenced it, so on a
+  // machine without a battery there was no way to switch profiles.
+  "system.power-profile": {"icon":"\uf0e7","label":"Power profile","provider":"power-profiles"},
+
+  // Rebase this machine onto another Hurunagus variant, through hurubase
+  // (github.com/wegweg7979/hurunagus-rebase) — the same command the image README
+  // documents.  omarchy-hurunagus-rebase wraps it: hurubase's prompts read
+  // /dev/tty, so it needs a real terminal, and the wrapper fetches a copy for a
+  // machine that has none.  A rebase is a reboot, not an in-place change, and
+  // the variant you are already running is refused by hurubase itself.
+  // The same helper's plan, the payload's drift and the flatpaks this image
+  // suggests, in OmaControl's Image page.  The page only reads: the run itself
+  // is handed to a terminal from the row below, because hurubase prompts on
+  // /dev/tty and sudo needs somewhere to ask for a password.
+
+  // The payload replay: the image ships its config deltas, an atomic rebase
+  // never seeds them into an existing $HOME, and this runs omarchy-hurunagus-
+  // configs from a terminal, where its progress can be read.  OmaControl's
+  // autostart entry runs the same check at login, silently, and opens the Image
+  // page only when there is something to say.
+  "system.replay-configs": {"icon":"\uf01e","label":"Replay Hurunagus configs","aliases":["hurureplay","replay"],"description":"omarchy-hurunagus-configs, when $HOME has drifted from the image","when":"omarchy-cmd-present omacontrol","action":"omacontrol image replay"},
+
+  // The full-screen retro weather board (dan.weatherboard, from the plugins
+  // directory above). A panel has no bar slot to be clicked, so the menu row is
+  // how it is reached on a fresh machine; the weather pill's own popup is the
+  // bar widget beside the clock. Sits under Trigger with the other summon rows
+  // (clipboard history, the speed tests). Bind a key to the same command
+  // yourself if you want one -- Omarchy ships no binding for it, and
+  // ~/.config/hypr/bindings.lua is personal overrides, so the payload must not
+  // own it.
+  "trigger.weather-board": {"icon":"\uf0c2","label":"Weather board","aliases":["weather-board","forecast"],"description":"the full-screen retro forecast, on the focused monitor","action":"omarchy-shell shell summon dan.weatherboard"},
+
+  // The full-screen retro fleet board (huru.fleet, from the plugins directory
+  // above) -- every box's health, image/deployment state and network at a
+  // glance. Like the weather board it is a panel with no bar slot, so on a
+  // fresh machine this menu row is the only way to reach it: the payload must
+  // not own ~/.config/hypr/bindings.lua, which flea and the user also write.
+  // Its data comes from .hermes/scripts/fleet-probe.py below; with that script
+  // missing the board still opens and reports the probe as unavailable.
+  "trigger.fleet-board": {"icon":"\uf233","label":"Fleet board","aliases":["fleet-board","fleet"],"description":"every machine's health, deployment state and network, on the focused monitor","action":"omarchy-shell shell summon huru.fleet"},
+
+  // OmaControl, the settings window, installed from its COPR by
+  // build_files/build.sh. It is an app of its own now, not the bar plugin whose
+  // gear used to open it, so there is no widget to click: on a fresh machine
+  // this row and the app launcher are how it is reached. Bind a key to
+  // `omacontrol` yourself if you want one -- the payload must not own
+  // ~/.config/hypr/bindings.lua, which flea and the user also write.
+  "setup.omacontrol": {"icon":"\uf013","label":"OmaControl","aliases":["omacontrol","settings"],"description":"every Omarchy and Hyprland setting in one window","when":"omarchy-cmd-present omacontrol","action":"omacontrol"},
+}

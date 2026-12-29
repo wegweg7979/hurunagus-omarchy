@@ -1,0 +1,91 @@
+{
+  "bar": {
+    "background": "opaque",
+    "layout": {
+      "center": [
+        {
+          "id": "omarchy.clock",
+          "format": "ddd d MMM HH:mm",
+          "formatAlt": "d MMMM 'W'ww yyyy",
+          "verticalFormat": "HH\n—\nmm"
+        }
+      ],
+      "centerBegin": [
+        {
+          "id": "omarchy.indicators"
+        }
+      ],
+      "centerEnd": [
+        {
+          "id": "huru.calendar"
+        },
+        {
+          "id": "dan.weather",
+          "windUnit": "mph"
+        },
+        {
+          "id": "omarchy.media",
+          "scrollTitles": false
+        },
+        {
+          "id": "omarchy.system-update"
+        }
+      ],
+      "left": [
+        {
+          "id": "omarchy.menu"
+        },
+        {
+          "id": "huru.workspaces"
+        }
+      ],
+      "right": [
+        {
+          "id": "omarchy.tray"
+        },
+        {
+          "id": "omarchy.keyboard-layout"
+        },
+        {
+          "id": "thord.powerprofile"
+        },
+        {
+          "id": "omarchy.bluetooth"
+        },
+        {
+          "id": "omarchy.network"
+        },
+        {
+          "id": "omarchy.audio"
+        },
+        {
+          "id": "dan.display"
+        },
+        {
+          "id": "huru.hyprglaze"
+        },
+        {
+          "id": "omarchy.power"
+        }
+      ]
+    },
+    "position": "bottom"
+  },
+  "dock": {
+    "visibility": "off"
+  },
+  "idle": {
+    "lock": 900,
+    "screensaver": 300
+  },
+  "plugins": [
+    {
+      "id": "dan.weatherboard",
+      "windUnit": "mph"
+    },
+    {
+      "id": "huru.fleet"
+    }
+  ],
+  "version": 1
+}
