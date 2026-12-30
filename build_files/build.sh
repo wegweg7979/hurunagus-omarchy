@@ -225,9 +225,14 @@ register_edge_tts_module() {
 # (sshd hardening, sysctl, default device groups, Hermes agent provisioner,
 # flatpak install unit/script, libvirt default network, edge-tts module conf,
 # yt-dlp.conf, bgutil-pot unit, brave wrapper + desktop entry).
-# It is copied over the base root as-is; the Fedora-only pieces of
-# hurunagus-hyprland (SDDM theme, container signature policy, btrfs upkeep,
-# kernel Secure Boot cert, firewalld unit, ujust recipe) are deliberately absent.
+# It is copied over the base root as-is. For login and boot that is the
+# greeter's Hurunagus wordmark (default/splash/ui/Logo.qml, over the base's)
+# and the bootc kargs (usr/lib/bootc/kargs.d/20-splash.toml: quiet splash);
+# the plymouth boot splash itself is branded and rebuilt into the initramfs
+# by brand_boot_splash() and rebuild_initramfs() below. SDDM does not exist
+# here (greetd + Omarchy's Quickshell greeter), so the Fedora SDDM theme, and
+# the rest of the Fedora-only pieces (container signature policy, btrfs
+# upkeep, kernel Secure Boot cert, firewalld unit, ujust recipe), are absent.
 install_system_files() {
     echo "::group:: Installing Hurunagus system files"
     [[ -d $SYSTEM_FILES ]] || die "system_files not found at $SYSTEM_FILES"
@@ -305,6 +310,59 @@ cache_font() {
     echo "::endgroup::"
 }
 
+# Login and boot look: the boot splash is plymouth's `omarchy` theme (the
+# base sets Theme=omarchy in /etc/plymouth/plymouthd.conf), drawn from a
+# dracut systemd initramfs. The base builds its initramfs before plymouth is
+# installed, so it carries no splash at all; brand_boot_splash() puts the
+# Hurunagus wordmark and the shipped theme's background into the theme, and
+# rebuild_initramfs() rebuilds the initramfs with dracut's 45plymouth module
+# so plymouth actually runs at boot. Upstream Omarchy's own omarchy-splash
+# (sway + Quickshell) is an mkinitcpio busybox hook, not this boot chain's.
+brand_boot_splash() {
+    echo "::group:: Branding the boot splash (plymouth)"
+    python3 "${HERE}/boot-splash-branding.py"
+    # The greeter's wordmark (Logo.qml) is shipped by system_files; prove the
+    # file that landed is the Hurunagus one and that Splash.qml still holds
+    # the contract it was written against (aspect + accent tint).
+    grep -q 'Hurunagus wordmark' /usr/share/omarchy/default/splash/ui/Logo.qml \
+        || die "greeter Logo.qml is not the Hurunagus one"
+    grep -q 'logo.width / 800' /usr/share/omarchy/default/splash/ui/Logo.qml \
+        || die "greeter Logo.qml lacks the Hurunagus geometry"
+    grep -q 'height: width \* 19 / 81' /usr/share/omarchy/default/splash/ui/Splash.qml \
+        || die "Splash.qml no longer lays the logo out at the 800:188 aspect Logo.qml assumes"
+    grep -q 'color: window.colors.accent' /usr/share/omarchy/default/splash/ui/Splash.qml \
+        || die "Splash.qml no longer tints the logo with the theme accent"
+    echo "::endgroup::"
+}
+
+# Rebuild the base's initramfs with plymouth in it. The base builds it with
+# the same dracut invocation (arch-bootc build_files/initramfs.sh), before the
+# Omarchy layer has installed plymouth, so 45plymouth was never included.
+# What must land in the image is asserted against lsinitrd: the daemon and
+# client, the omarchy theme (config, script, logo) and the systemd units that
+# start plymouth in the initrd (initrd-switch-root.target.wants).
+rebuild_initramfs() {
+    echo "::group:: Rebuilding the initramfs with plymouth"
+    command -v dracut >/dev/null || die "dracut missing (the base builds its initramfs with it)"
+    local kver img listing
+    kver="$(basename "$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)")"
+    [[ -n $kver && -f /usr/lib/modules/$kver/vmlinuz ]] || die "no kernel under /usr/lib/modules"
+    img="/usr/lib/modules/${kver}/initramfs.img"
+    dracut --force --kver "$kver" "$img"
+    listing="$(lsinitrd "$img")"
+    for f in \
+        usr/bin/plymouthd \
+        usr/bin/plymouth \
+        usr/share/plymouth/themes/omarchy/omarchy.plymouth \
+        usr/share/plymouth/themes/omarchy/omarchy.script \
+        usr/share/plymouth/themes/omarchy/logo.png \
+        usr/lib/systemd/system/initrd-switch-root.target.wants/plymouth-start.service; do
+        grep -qF -- "$f" <<<"$listing" || die "initramfs is missing $f"
+    done
+    echo "initramfs ${kver}: plymouth + the omarchy theme present ($(du -h "$img" | cut -f1))"
+    echo "::endgroup::"
+}
+
 enable_units() {
     echo "::group:: Enabling units"
     systemctl enable add-default-user-groups.service
@@ -352,6 +410,10 @@ verify_payload() {
         /usr/bin/dnsmasq \
         /usr/share/hurunagus/theme.conf \
         /usr/share/hurunagus/flatpaks.list \
+        /usr/share/hurunagus/changelog.md \
+        /usr/share/plymouth/themes/omarchy/logo.png \
+        /usr/share/omarchy/default/splash/ui/Logo.qml \
+        /usr/lib/bootc/kargs.d/20-splash.toml \
         /usr/share/backgrounds/hurunagus/hurunagus.png \
         /usr/share/fonts/hurunagus/HuruPixel-Regular.ttf \
         /usr/share/hurunagus/config/.config/omarchy/shell.json \
@@ -450,6 +512,29 @@ verify_payload() {
     grep -q 'scrollTitles' /usr/share/omarchy/shell/plugins/services/media/BarWidget.qml \
         || die "media BarWidget scrollTitles patch missing"
 
+    # Login and boot wordmark: the plymouth logo is the 800x188 PNG the
+    # branding step renders (not a stub or the base's Omarchy one), the theme
+    # script carries the Hurunagus background, and the kargs add the quiet
+    # splash bootc reads at install/upgrade.
+    python3 -c '
+import struct, sys
+d = open(sys.argv[1], "rb").read(24)
+sys.exit(0 if d[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", d[16:24]) == (800, 188) else 1)
+' /usr/share/plymouth/themes/omarchy/logo.png \
+        || die "plymouth logo.png is not the 800x188 wordmark"
+    grep -q 'Hurunagus: the shipped theme' /usr/share/plymouth/themes/omarchy/omarchy.script \
+        || die "plymouth theme script carries no Hurunagus background"
+    grep -qE '^Window\.SetBackgroundTopColor\([0-9.]+, [0-9.]+, [0-9.]+\);$' \
+        /usr/share/plymouth/themes/omarchy/omarchy.script \
+        || die "plymouth theme script SetBackgroundTopColor is malformed"
+    grep -qE '^Window\.SetBackgroundBottomColor\([0-9.]+, [0-9.]+, [0-9.]+\);$' \
+        /usr/share/plymouth/themes/omarchy/omarchy.script \
+        || die "plymouth theme script SetBackgroundBottomColor is malformed"
+    grep -q '^kargs = \["quiet", "splash"\]' /usr/lib/bootc/kargs.d/20-splash.toml \
+        || die "kargs.d/20-splash.toml lacks quiet splash"
+    grep -q '^# hurunagus-omarchy' /usr/share/hurunagus/changelog.md \
+        || die "changelog.md is not the Hurunagus Omarchy one"
+
     # speech-dispatcher must have the edge module as default.
     grep -q '^AddModule "edge"[[:space:]]' /etc/speech-dispatcher/speechd.conf \
         || die "speechd.conf lacks AddModule edge"
@@ -530,6 +615,8 @@ case "$PHASE" in
         seed_skel
         install_flatpaks_list
         cache_font
+        brand_boot_splash
+        rebuild_initramfs
         enable_units
         verify_payload
         clean_build_state

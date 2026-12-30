@@ -29,6 +29,28 @@ sudo bootc upgrade
 sudo bootc switch ghcr.io/wegweg7979/hurunagus-omarchy:latest   # first switch
 ```
 
+## Login and boot look
+
+- **Login screen** — Omarchy's greetd greeter (Hyprland + Quickshell,
+  `/usr/share/omarchy/default/splash/ui/`). Its wordmark is the Hurunagus
+  one (`Logo.qml`, the same 800x188 wordmark as `/usr/share/omarchy/logo.svg`),
+  shaded into seven bands from the theme accent; colours come from
+  `/var/lib/omarchy/login/colors`, which Omarchy writes on every theme change.
+- **Boot splash** — plymouth's `omarchy` theme, on a dracut systemd initramfs.
+  The base builds its initramfs before plymouth is installed, so it had no
+  splash; this image rebuilds it with dracut's 45plymouth module
+  (`rebuild_initramfs` in `build_files/build.sh`). `boot-splash-branding.py`
+  renders the theme's `logo.png` from the same wordmark in the shipped
+  theme's accent and recolours the theme script's background to its
+  background, so the splash hands over to the login screen without a colour
+  jump. Upstream Omarchy's `omarchy-splash` hook is an mkinitcpio busybox
+  splash and is not used by this boot chain.
+- **Quiet console** — `/usr/lib/bootc/kargs.d/20-splash.toml` adds `quiet
+  splash`; bootc applies image kargs at install and when staging an update.
+- **Changelog** — `/usr/share/hurunagus/changelog.md`.
+- After a reboot, check the splash actually ran: `journalctl -b -u
+  plymouth-start -u plymouth-quit` (started and quit at multi-user).
+
 ## Build
 
 ```sh

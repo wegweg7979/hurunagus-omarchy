@@ -1,0 +1,10 @@
+# Boot splash and quiet console for the plymouth theme.
+#
+# The bootc systemd-boot entries get their options from the image's kargs.d:
+# bootc applies these at install and when it stages an update (the base's
+# 10-rootfs-rw.toml rw is one). quiet stops the kernel's probe messages
+# scrolling across the splash; splash is the conventional plymouth marker
+# (dracut's systemd initramfs starts plymouth on !plymouth.enable=0, so it is
+# not required, just expected). The splash itself comes from the initramfs
+# build.sh rebuilds with dracut's 45plymouth module and the omarchy theme.
+kargs = ["quiet", "splash"]
